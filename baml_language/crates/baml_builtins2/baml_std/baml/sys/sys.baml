@@ -233,6 +233,10 @@ rust "std_process" class WritePipe {
 /// collects both stdout and stderr. Nonzero exit codes are returned normally.
 /// A timeout terminates this command; cancelling the call releases the child
 /// handle without killing the process. Explicit `input` is written to a pipe.
+/// With `kill_group = true`, the command gets its own process group and a timeout
+/// requests termination of that whole group. On Unix the command then leaves the
+/// terminal's foreground group, so it doesn't receive Ctrl-C and can't read from the
+/// terminal. On Windows it throws InvalidArgument before starting the command.
 /// The parent environment is inherited by default. `env` overrides variables;
 /// null values remove them. `inherit_env = false` starts with an empty environment.
 /// With `forward_signals = true`, Unix SIGINT, SIGTERM and SIGHUP are forwarded
@@ -258,6 +262,7 @@ function run(
     stderr: Stdio = "inherit",
     capture_output: bool = false,
     forward_signals: bool = false,
+    kill_group: bool = false,
 ) -> ProcessOutput throws root.errors.Io | root.errors.Timeout | root.errors.InvalidArgument {
     let options = _ProcessOptions {
         cwd: cwd,
@@ -268,7 +273,7 @@ function run(
         stdin: stdin,
         stdout: stdout,
         stderr: stderr,
-        detached: false,
+        detached: kill_group,
         forward_signals: forward_signals,
     };
     if (capture_output) {
@@ -289,8 +294,8 @@ rust "std_process" function _run(
 
 /// Interpret a command string in the host's shell and wait for its result.
 /// Supports pipes, redirection and other shell syntax. Output and timeout
-/// behavior and environment options are the same as `run`; this function
-/// always uses a shell. `forward_signals` has the same behavior as `run`;
+/// behavior, `kill_group` and environment options are the same as `run`; this
+/// function always uses a shell. `forward_signals` has the same behavior as `run`;
 /// signals target the shell, which is responsible for handling its children.
 function shell(
     command: string,
@@ -304,6 +309,7 @@ function shell(
     stderr: Stdio = "inherit",
     capture_output: bool = false,
     forward_signals: bool = false,
+    kill_group: bool = false,
 ) -> ProcessOutput throws root.errors.Io | root.errors.Timeout | root.errors.InvalidArgument {
     let options = _ProcessOptions {
         cwd: cwd,
@@ -314,7 +320,7 @@ function shell(
         stdin: stdin,
         stdout: stdout,
         stderr: stderr,
-        detached: false,
+        detached: kill_group,
         forward_signals: forward_signals,
     };
     if (capture_output) {

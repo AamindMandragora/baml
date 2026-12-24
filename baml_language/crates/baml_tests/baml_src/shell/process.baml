@@ -590,6 +590,21 @@ function proc_kill_group_requires_detached() -> bool {
     { child.kill(group = true); false } catch (e) { baml.errors.Io => true }
 }
 
+// Runs a script whose background job creates a file after a second, with a much
+// shorter timeout. The file only appears if that job outlives the timeout.
+function proc_run_timeout_background_job_survives(script: string) -> bool {
+    let dir = baml.fs.make_temp_dir("baml_run_kill_group_");
+    defer { baml.fs.remove_dir_all(dir); }
+    let marker = dir + "/survived";
+    {
+        baml.sys.run("sh", args = ["-c", script, marker], timeout = baml.time.Duration.from_milliseconds(100), capture_output = true, kill_group = true);
+    } catch (e) {
+        baml.errors.Timeout => {},
+    };
+    baml.sys.sleep(baml.time.Duration.from_milliseconds(1500));
+    baml.fs.exists(marker)
+}
+
 testset "process_unix" {
     if (baml.sys.platform() != "windows") {
         test "shell_pipe_connects_commands" {
@@ -746,6 +761,15 @@ testset "process_unix" {
 
         test "subprocess_kill_group_requires_detached" {
             assert.is_true(proc_kill_group_requires_detached())
+        }
+
+        test "run_kill_group_timeout_terminates_background_job" {
+            assert.equal(proc_run_timeout_background_job_survives("(sleep 1; touch \"$0\") & wait"), false)
+        }
+
+        // The shell exits right away, but the job keeps the output pipe open.
+        test "run_kill_group_timeout_after_shell_exits" {
+            assert.equal(proc_run_timeout_background_job_survives("(sleep 1; touch \"$0\") &"), false)
         }
     }
 }

@@ -1202,6 +1202,20 @@ fn kill_process_group(_child: &tokio::process::Child, _detached: bool) -> Result
     })
 }
 
+/// Kills what is left of the group that `leader` started, even if `leader` itself has exited.
+/// The OS doesn't reuse the ID while the group has members. If the group is already empty,
+/// the ID could in theory belong to a new group.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn kill_command_group(leader: u32) {
+    if let Ok(group) = libc::pid_t::try_from(leader) {
+        let _ = unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_command_group(_leader: u32) {}
+
 fn kill_child(
     child: &mut tokio::process::Child,
     group: bool,
@@ -1646,6 +1660,14 @@ async fn run_process(
     label: &str,
 ) -> Result<owned::sys::ProcessOutput, VmRustFnError> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    #[cfg(not(unix))]
+    if options.detached {
+        return Err(VmBamlError::InvalidArgument {
+            message: "kill_group is not yet supported on this OS".to_string(),
+        }
+        .into());
+    }
+
     let timeout = process_timeout(options.timeout.as_ref())?;
     let mut forwarding = ForwardSignals::new(options.forward_signals, options.detached)?;
     configure_process(cmd, &options, working_dir)?;
@@ -1653,6 +1675,8 @@ async fn run_process(
     let mut child = cmd.spawn().map_err(|error| VmBamlError::Io {
         message: format!("Failed to spawn '{label}': {error}"),
     })?;
+    // `run` only sets `detached` for `kill_group = true`.
+    let group_leader = if options.detached { child.id() } else { None };
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1730,15 +1754,19 @@ async fn run_process(
                     // An explicitly configured run timeout requests termination.
                     // Reaping continues independently; pipe draining cannot extend
                     // the deadline when descendants still hold their ends open.
-                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-                    if kill_tx
-                        .send(ProcessKillRequest {
-                            group: false,
-                            ack: ack_tx,
-                        })
-                        .is_ok()
-                    {
-                        let _ = ack_rx.await;
+                    if let Some(leader) = group_leader {
+                        kill_command_group(leader);
+                    } else {
+                        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                        if kill_tx
+                            .send(ProcessKillRequest {
+                                group: false,
+                                ack: ack_tx,
+                            })
+                            .is_ok()
+                        {
+                            let _ = ack_rx.await;
+                        }
                     }
                     Err(process_timeout_error(&label, Some(timeout)).into())
                 }

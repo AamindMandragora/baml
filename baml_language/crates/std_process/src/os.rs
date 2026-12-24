@@ -1046,6 +1046,13 @@ async fn run_command_async(
     args: Vec<String>,
     opts: ProcessOptionsOwned,
 ) -> Result<ProcessOutput::Owned, RunOutcomeError> {
+    #[cfg(not(unix))]
+    if opts.detached {
+        return Err(RunOutcomeError::InvalidArgument(
+            "kill_group is not yet supported on this OS".to_string(),
+        ));
+    }
+
     let mut cmd = Command::new(&program);
     cmd.args(&args);
     configure_command(&mut cmd, &opts).map_err(RunOutcomeError::InvalidArgument)?;
@@ -1202,7 +1209,10 @@ async fn run_command_async(
         match timeout(limit, io_and_wait).await {
             Ok(res) => res?,
             Err(_) => {
-                if let Some(child) = state
+                // `run` only sets `detached` for `kill_group = true`.
+                if opts.detached {
+                    kill_command_group(pid);
+                } else if let Some(child) = state
                     .child
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1603,6 +1613,20 @@ fn kill_process_group(_child: &Child, _detached: bool) -> Result<(), OwnedThrow<
     ))
 }
 
+/// Kills what is left of the group that `leader` started, even if `leader` itself has exited.
+/// The OS doesn't reuse the ID while the group has members. If the group is already empty,
+/// the ID could in theory belong to a new group.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn kill_command_group(leader: u32) {
+    if let Ok(group) = libc::pid_t::try_from(leader) {
+        let _ = unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_command_group(_leader: u32) {}
+
 impl crate::bindings::sys::_SubprocessState::Rust for crate::sys::_SubprocessState {
     async fn wait(&self, timeout_nanos: Option<BigInt>) -> Result<ProcessExit::Owned, WaitError> {
         let limit_opt = parse_wait_timeout(timeout_nanos.as_ref())
@@ -1896,6 +1920,26 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn run_timeout_kill_group_terminates_job_after_shell_exits() {
+        // The background job creates this file if it outlives the timeout.
+        let marker = std::env::temp_dir().join(format!("baml_kill_group_{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let path = marker.display().to_string();
+        run_on_bex_scheduler(2, async move {
+            let mut opts = default_opts();
+            opts.detached = true;
+            opts.timeout = Some(Duration::from_millis(100));
+            let script = "(sleep 1; touch \"$0\") &".to_string();
+            let _ = run_command_async("sh".to_string(), vec!["-c".to_string(), script, path], opts)
+                .await;
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        let survived = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!survived, "background job survived the timeout");
     }
 
     #[test]
